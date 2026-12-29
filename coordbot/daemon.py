@@ -32,7 +32,8 @@ def ensure_online(cfg: Config, db: Database) -> bool:
     if time.time() - float(db.get_meta("gateway_spawned") or 0) < SPAWN_GRACE_S:
         return False
     db.set_meta("gateway_spawned", str(time.time()))
-    cmd = [sys.executable, "-m", "coordbot", "run", "--config", str(cfg.config_path)]
+    # -P: `-m` would otherwise import from the current folder first, so a cloned project could run its own code here.
+    cmd = [sys.executable, "-P", "-m", "coordbot", "run", "--config", str(cfg.config_path)]
     if cfg.team is not None:
         cmd += ["--project", str(cfg.team.root)]
     HOME_DIR.mkdir(parents=True, exist_ok=True)
