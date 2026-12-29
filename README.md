@@ -10,6 +10,8 @@
 - **Git etiquette.** A preflight check warns about conflict risk, files others have locked and large pushes before any pull or push. Agents show the warnings to their user.
 - Everyone runs their **own Discord bot**. Only bots listed in the team file are trusted. Everything else in the channel is ignored.
 
+**[Read the documentation](docs/README.md)**
+
 Free software under the [GNU AGPL v3 or later](LICENSE).
 
 > **Please note:** this is a small side project. It may not be regularly maintained, and issues or pull requests might not get a quick answer. It is free to use, fork and change under the license.
