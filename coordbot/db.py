@@ -49,6 +49,8 @@ MIGRATIONS = [
     ("messages", "thread_id", "INTEGER"),
     ("messages", "reply_to", "INTEGER"),
     ("messages", "mentions", "TEXT"),
+    ("events", "change", "TEXT"),
+    ("locks", "change", "TEXT"),
 ]
 
 
@@ -125,11 +127,12 @@ class Database:
         with self.conn:
             self.conn.execute(
                 "INSERT OR IGNORE INTO events (msg_id, author_id, agent, type, uid, files, text, ttl,"
-                " commit_sha, all_flag, ts, kind, action, branch, channel_id)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " commit_sha, all_flag, ts, kind, action, branch, channel_id, change)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (msg_id, author_id, ev.agent, ev.type, ev.id, json.dumps(list(ev.files)), ev.text,
                  ev.ttl, ev.commit, int(ev.all), ts, getattr(ev, "kind", None),
-                 getattr(ev, "action", None), getattr(ev, "branch", None), channel_id))
+                 getattr(ev, "action", None), getattr(ev, "branch", None), channel_id,
+                 ev.change))
 
     def insert_commit(self, c: Any, ts: float, msg_id: int, raw: dict[str, Any]) -> None:
         with self.conn:
@@ -148,16 +151,17 @@ class Database:
         rows = self.conn.execute("SELECT * FROM events ORDER BY msg_id").fetchall()
         return [EventRow(r["msg_id"], r["author_id"], r["agent"], r["type"], r["uid"],
                          tuple(json.loads(r["files"])), r["text"] or "", r["ttl"],
-                         bool(r["all_flag"]), r["ts"]) for r in rows]
+                         bool(r["all_flag"]), r["ts"], r["change"] or "") for r in rows]
 
     def rebuild_locks(self, default_ttl: int = 120) -> None:
         locks = derive_locks(self.event_rows(), default_ttl)
         with self.conn:
             self.conn.execute("DELETE FROM locks")
             self.conn.executemany(
-                "INSERT INTO locks VALUES (?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO locks (msg_id, file, author_id, agent, uid, reason, ts, expires_ts, released_by,"
+                " change) VALUES (?,?,?,?,?,?,?,?,?,?)",
                 [(l.msg_id, l.file, l.author_id, l.agent, l.uid, l.reason, l.ts, l.expires_ts,
-                  l.released_by) for l in locks])
+                  l.released_by, l.change) for l in locks])
 
     def active_locks(self, now: float | None = None) -> list[Lock]:
         now = time.time() if now is None else now
@@ -165,7 +169,7 @@ class Database:
             "SELECT * FROM locks WHERE released_by IS NULL AND expires_ts > ? ORDER BY msg_id, file",
             (now,)).fetchall()
         return [Lock(r["msg_id"], r["file"], r["author_id"], r["agent"], r["uid"], r["reason"] or "",
-                     r["ts"], r["expires_ts"], None) for r in rows]
+                     r["ts"], r["expires_ts"], None, change=r["change"] or "") for r in rows]
 
     # reads
     def recent_events(self, types: tuple[str, ...], limit: int) -> list[sqlite3.Row]:
@@ -295,4 +299,9 @@ class Database:
         return str(r["author_name"]) if r else None
 
     def own_actions(self, limit: int) -> list[sqlite3.Row]:
-        return self.conn.execute("SELECT * FROM own_actions ORDER BY msg_id DESC LIMIT ?", (limit,)).fetchall()
+        return self.conn.execute("SELECT o.*, e.change FROM own_actions o LEFT JOIN events e ON e.msg_id = o.msg_id"
+                                 " ORDER BY o.msg_id DESC LIMIT ?", (limit,)).fetchall()
+
+    def events_of_change(self, change: str) -> list[sqlite3.Row]:
+        """Everything anybody did for one piece of work, oldest first."""
+        return self.conn.execute("SELECT * FROM events WHERE change=? ORDER BY msg_id", (change,)).fetchall()

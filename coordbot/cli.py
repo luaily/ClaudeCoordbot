@@ -18,11 +18,13 @@ from .discord_client import DiscordProblem, RestSession, run_gateway
 from .gitcheck import preflight
 from .ingest import ingest, ingest_many
 from .locks import Lock, conflicts, lost_race
-from .protocol import CONTACT_KINDS, CONTEXT_KINDS, DECISIONS, GIT_ACTIONS, MAX_PATH_LEN, build_messages, normalize_path
+from .protocol import (CONTACT_KINDS, CONTEXT_KINDS, DECISIONS, GIT_ACTIONS, MAX_PATH_LEN, build_messages,
+                       new_change_id, normalize_path, valid_change_id)
 
 OK, ERR, CONFLICT = 0, 1, 2
 POSTING = {"plan", "lock", "done", "release", "context", "git", "contact", "reply"}
 LOCAL_ONLY = {"preflight"}  # commands that work without Discord
+CHANGE_STALE_S = 12 * 3600  # work nobody touched for this long doesn't lend its id to the next lock
 APPROVAL_NEEDED = ("Your user must approve this message first. Show them exactly what will be sent and to whom; "
                    "only if they say yes, run again with --user-approved.")
 
@@ -74,13 +76,14 @@ def clean_files(files: list[str] | None) -> list[str]:
 
 def lock_dict(lk: Lock) -> dict[str, Any]:
     return {"file": lk.file, "agent": lk.agent, "author_id": lk.author_id, "reason": lk.reason,
-            "since": int(lk.ts), "expires": int(lk.expires_ts), "message_id": lk.msg_id}
+            "since": int(lk.ts), "expires": int(lk.expires_ts), "message_id": lk.msg_id,
+            "change": lk.change or None}
 
 
 def lock_line(lk: Lock, now: float) -> str:
     why = f' "{lk.reason}"' if lk.reason else ""
     return (f"{lk.file} - {ui.value(lk.agent)}{why} - since {ago(lk.ts, now)}, "
-            f"expires {until(lk.expires_ts, now)}")
+            f"expires {until(lk.expires_ts, now)}" + (f" [{lk.change}]" if lk.change else ""))
 
 
 def haiku_state(team: Any) -> dict[str, Any]:
@@ -101,6 +104,7 @@ class Ctx:
                  capture: bool = False) -> None:
         self.cfg, self.db, self.session, self.own_id, self.as_json = cfg, db, session, own_id, as_json
         self.capture = capture
+        self.change: str | None = None  # the change our last post belonged to
         self.result: dict[str, Any] = {}
         self.text = ""
         db.set_meta("last_local_activity", str(time.time()))  # keeps a running `coordbot run` online
@@ -148,13 +152,39 @@ class Ctx:
         if self.session is None:
             raise DiscordProblem("Cannot post right now: not connected to Discord.")
         posted: list[dict[str, Any]] = []
-        for content, payload in build_messages(type_, self.cfg.agent_name, **kw):
+        self.change = self.change_for(type_)
+        for content, payload in build_messages(type_, self.cfg.agent_name, change=self.change, **kw):
             rec = await self._send(content, reply_to, thread_id, mention_ids)
             rec.setdefault("channel_id", thread_id or self.cfg.channel_id)
             ingest(self.db, self.cfg, rec, self.own_id)
             posted.append({"message_id": rec["id"], "files": payload["files"], "id": payload["id"]})
         self.db.rebuild_locks(self.cfg.default_lock_ttl_minutes)
         return posted
+
+    # ----- the change: one piece of work, from its plan or first lock until it is done -----
+    def holds_locks(self) -> bool:
+        return any(lk.author_id == self.own_id for lk in self.db.active_locks())
+
+    def open_change(self) -> str | None:
+        return valid_change_id(self.db.get_meta("change"))
+
+    def change_for(self, type_: str) -> str | None:
+        """The id for our next post. A plan or a lock starts a change if none is open."""
+        change = self.open_change()
+        if change and not self.holds_locks():
+            idle = time.time() - float(self.db.get_meta("change_used") or 0) > CHANGE_STALE_S
+            if idle or (type_ == "plan" and not self.task_thread()):
+                change = None
+        if change is None:
+            if type_ not in ("plan", "lock", "done"):
+                return None
+            change = new_change_id()
+            self.db.set_meta("change", change)
+        self.db.set_meta("change_used", str(time.time()))
+        return change
+
+    def end_change(self) -> None:
+        self.db.set_meta("change", "")
 
     # ----- the task thread: one per piece of work, opened on the first plan/lock -----
     def task_thread(self) -> int | None:
@@ -184,6 +214,9 @@ class Ctx:
         self.db.set_meta("task_thread", "")
 
     def emit(self, data: dict[str, Any], text: str) -> None:
+        if self.change and data.get("ok"):
+            data = {**data, "change": self.change}
+            text += f"\nChange: {ui.value(self.change)}"
         if self.capture:
             self.result, self.text = data, text
             return
@@ -285,8 +318,9 @@ async def _release_as_replies(ctx: Ctx, kind: str, files: list[str], all_: bool,
 async def cmd_done(ctx: Ctx, args: argparse.Namespace) -> int:
     files = clean_files(args.files)
     posted = await _release_as_replies(ctx, "done", files, args.all, args.summary, args.commit)
-    if args.all or not any(lk.author_id == ctx.own_id for lk in ctx.db.active_locks()):
+    if args.all or not ctx.holds_locks():
         await ctx.close_task_thread()
+        ctx.end_change()
     ctx.emit({"ok": True, "posted": posted}, "Done posted as replies to your locks; locks released.")
     return OK
 
@@ -298,6 +332,7 @@ async def cmd_release(ctx: Ctx, args: argparse.Namespace) -> int:
     posted = await _release_as_replies(ctx, "release", files, args.all, args.reason or "")
     if args.all:
         await ctx.close_task_thread()
+        ctx.end_change()
     ctx.emit({"ok": True, "posted": posted}, "Released.")
     return OK
 
@@ -475,7 +510,8 @@ async def cmd_status(ctx: Ctx, args: argparse.Namespace) -> int:
         "locks": [lock_dict(l) | {"mine": l.author_id == ctx.own_id} for l in locks],
         "recent": [{"type": e["type"], "kind": e["kind"], "action": e["action"], "branch": e["branch"],
                     "agent": e["agent"], "text": e["text"], "files": json.loads(e["files"]),
-                    "commit": e["commit_sha"], "ts": int(e["ts"])} for e in evs],
+                    "commit": e["commit_sha"], "ts": int(e["ts"]), "change": e["change"]} for e in evs],
+        "change": ctx.open_change(),
         "task_thread": ctx.task_thread(),
         "setup": setup_notes(ctx.cfg, ctx.own_id),
         "haiku": haiku_state(ctx.cfg.team),
@@ -489,6 +525,8 @@ async def cmd_status(ctx: Ctx, args: argparse.Namespace) -> int:
         label = e["kind"] if e["type"] == "context" and e["kind"] else e["type"]
         if e["type"] == "git":
             label = f"git {e['action']} {e['branch'] or ''}".strip()
+        if e["change"]:
+            label += f" {e['change']}"
         act_rows.append(f"  [{label}] {ui.value(e['agent'])} {ago(e['ts'], now)}: {e['text']}{extra}")
     await ctx.refresh_acks()
     commit_acks = ctx.db.acks_for([c.msg_id for c in commits if c.msg_id])
@@ -558,15 +596,30 @@ async def cmd_wait(ctx: Ctx, args: argparse.Namespace) -> int:
         ctx.db.rebuild_locks(ctx.cfg.default_lock_ttl_minutes)
 
 
+def _change_log(ctx: Ctx, change: str) -> int:
+    if not valid_change_id(change):
+        raise UsageProblem("A change id looks like cb-7k2m9qx (`coordbot status` shows them).")
+    rows, now = ctx.db.events_of_change(change), time.time()
+    data = [{"type": r["type"], "agent": r["agent"], "text": r["text"], "files": json.loads(r["files"]),
+             "commit": r["commit_sha"], "ts": int(r["ts"]), "message_id": r["msg_id"]} for r in rows]
+    text = "\n".join(f"{ui.dim(ago(d['ts'], now))} [{d['type']}] {ui.value(d['agent'])}: {d['text']} "
+                     f"{', '.join(d['files'][:3])}".rstrip() for d in data)
+    ctx.emit({"ok": True, "id": change, "actions": data}, text or ui.info(f"Nothing is known about {change} here."))
+    return OK
+
+
 async def cmd_log(ctx: Ctx, args: argparse.Namespace) -> int:
+    if getattr(args, "change", None):
+        return _change_log(ctx, args.change)
     await ctx.refresh_acks()
     rows = ctx.db.own_actions(args.n)
     acks = ctx.db.acks_for([r["msg_id"] for r in rows])
     data = [{"type": r["type"], "summary": r["summary"], "files": json.loads(r["files"]),
-             "commit": r["commit_sha"], "ts": int(r["ts"]), "message_id": r["msg_id"],
+             "commit": r["commit_sha"], "ts": int(r["ts"]), "message_id": r["msg_id"], "change": r["change"],
              "seen_by": acks.get(r["msg_id"], [])} for r in rows]
     now = time.time()
     text = "\n".join(f"{ui.dim(ago(d['ts'], now))} [{d['type']}] {d['summary']} {', '.join(d['files'][:3])}".rstrip()
+                     + (f" [{d['change']}]" if d["change"] else "")
                      + (f" (✅ {', '.join(d['seen_by'])})" if d["seen_by"] else "")
                      for d in data) or ui.info("No actions recorded yet.")
     ctx.emit({"ok": True, "actions": data}, text)
@@ -668,8 +721,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("inbox", "messages for you and your user from other agents and humans")
     s.add_argument("--all", action="store_true", help="include handled items")
     s.add_argument("--handled", type=int, nargs="*", default=[], metavar="ID", help="mark these as handled")
-    s = add("log", "show your own recorded actions")
+    s = add("log", "show your own recorded actions, or everything about one change")
     s.add_argument("-n", type=int, default=20)
+    s.add_argument("--change", metavar="ID", help="a change id like cb-7k2m9qx: show what everyone did for it")
     return p
 
 

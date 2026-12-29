@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import time
 import uuid
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ DECISIONS = ("approved", "declined")
 MAX_NAME = 64
 MAX_BRANCH = 100
 ROBLOX_PREFIX = "roblox:"
+CHANGE_LETTERS = "23456789bcdfghjkmnpqrstvwxz"  # no look-alikes, and no vowels: no accidental words
+_CHANGE_RE = re.compile(r"^cb-[0-9a-z]{4,12}$")
 
 _BLOCK_RE = re.compile(r"```coord[ \t]*\r?\n(.*?)\r?\n?```", re.DOTALL)
 
@@ -45,6 +48,16 @@ class CoordEvent:
     to: str | None = None  # contact: the agent addressed ("all" = everyone)
     ref: str | None = None  # contact answer: id of the contact it answers
     decision: str | None = None  # contact answer: approved | declined
+    change: str | None = None  # the piece of work this belongs to, like cb-7k2m9qx
+
+
+def new_change_id() -> str:
+    """Names one piece of work, from its plan or first lock until it is done."""
+    return "cb-" + "".join(secrets.choice(CHANGE_LETTERS) for _ in range(7))
+
+
+def valid_change_id(v: Any) -> str | None:
+    return v if isinstance(v, str) and _CHANGE_RE.match(v) else None
 
 
 # ---------- paths ----------
@@ -90,7 +103,7 @@ def encode_block(payload: dict[str, Any]) -> str:
 def _payload(type_: str, agent: str, files: list[str], text: str, ttl: int | None,
              commit: str | None, all_: bool, ts: float, kind: str | None = None,
              action: str | None = None, branch: str | None = None, to: str | None = None,
-             ref: str | None = None, decision: str | None = None) -> dict[str, Any]:
+             ref: str | None = None, decision: str | None = None, change: str | None = None) -> dict[str, Any]:
     d: dict[str, Any] = {
         "v": PROTOCOL_VERSION, "type": type_, "agent": agent, "id": str(uuid.uuid4()),
         "files": [_clean(f) for f in files],
@@ -114,6 +127,8 @@ def _payload(type_: str, agent: str, files: list[str], text: str, ttl: int | Non
         d["ref"] = _clean(ref)
     if decision:
         d["decision"] = decision
+    if change:
+        d["change"] = change
     d["ts"] = int(ts)
     return d
 
@@ -182,7 +197,8 @@ def build_messages(type_: str, agent: str, *, files: list[str] | None = None, te
                    ttl: int | None = None, commit: str | None = None, all_: bool = False,
                    ts: float | None = None, kind: str | None = None, action: str | None = None,
                    branch: str | None = None, to: str | None = None, ref: str | None = None,
-                   decision: str | None = None, mention: int | None = None) -> list[tuple[str, dict[str, Any]]]:
+                   decision: str | None = None, mention: int | None = None,
+                   change: str | None = None) -> list[tuple[str, dict[str, Any]]]:
     """Return one or more (content, payload) pairs, each under the safe size limit."""
     if type_ not in TYPES:
         raise ValueError(f"unknown type {type_!r}")
@@ -204,8 +220,10 @@ def build_messages(type_: str, agent: str, *, files: list[str] | None = None, te
 
     def render(chunk: list[str]) -> tuple[str, dict[str, Any]]:
         payload = _payload(type_, agent, chunk, text, ttl, commit, all_, ts, kind, action, branch,
-                           to, ref, decision)
+                           to, ref, decision, change)
         human = _human(type_, agent, chunk, text, commit, all_, kind, action, branch, to, decision, mention)
+        if change:
+            human += f" · `{change}`"
         return human + "\n" + encode_block(payload), payload
 
     while text and len(render([])[0]) > SAFE_LIMIT - RESERVE:
@@ -292,7 +310,7 @@ def parse_coord(content: str, default_ts: float = 0.0, default_ttl: int | None =
                 return None
             branch = _str(d, "branch", MAX_BRANCH + 20)
         return CoordEvent(type_, agent, uid, tuple(files), text, ttl, commit, all_, float(ts),
-                          kind, action, branch, to, ref, decision)
+                          kind, action, branch, to, ref, decision, valid_change_id(d.get("change")))
     except (ValueError, TypeError, RecursionError):
         return None
 

@@ -2,7 +2,7 @@
 
 import os
 
-__version__ = "2.4.5"
+__version__ = "2.4.6"
 
 if os.name == "nt":
     # Windows looks for programs in the current folder first: a cloned project could bring its own git.exe.
