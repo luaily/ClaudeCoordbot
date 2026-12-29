@@ -80,6 +80,15 @@ class Member:
 
 
 @dataclass(frozen=True)
+class TeamKey:
+    """A public signing key that counts for one bot (written by `coordbot key add`)."""
+
+    agent: str
+    bot_id: int
+    key: str
+
+
+@dataclass(frozen=True)
 class Team:
     """Shared project settings from .coordbot/team.toml (no secrets)."""
 
@@ -94,6 +103,10 @@ class Team:
     members: tuple[Member, ...] = ()
     haiku_defense: bool | None = None  # None = not set in the file (behaves as off, but warns)
     haiku_preflight: bool | None = None
+    signing_keys: tuple[TeamKey, ...] = ()
+
+    def keys_of(self, bot_id: int) -> frozenset[str]:
+        return frozenset(k.key for k in self.signing_keys if k.bot_id == bot_id)
 
     @property
     def root(self) -> Path:
@@ -167,6 +180,7 @@ def parse_team(data: dict[str, Any], path: Path) -> Team:
         errors.append("default_lock_ttl_minutes must be between 1 and 10080")
         ttl = None
     members = _members(data, errors)
+    keys = _signing_keys(data, errors)
     haiku: dict[str, bool | None] = {}
     for key in ("haiku_defense", "haiku_preflight"):
         val = data.get(key)
@@ -177,7 +191,7 @@ def parse_team(data: dict[str, Any], path: Path) -> Team:
     if errors:
         raise ConfigError(f"Problems in the team file {path}:\n" + "\n".join(f"  - {e}" for e in errors))
     return Team(path, project.strip(), channel_id, users, hooks, required, install, ttl, members,
-                haiku["haiku_defense"], haiku["haiku_preflight"])
+                haiku["haiku_defense"], haiku["haiku_preflight"], signing_keys=keys)
 
 
 def _members(data: dict[str, Any], errors: list[str]) -> tuple[Member, ...]:
@@ -196,6 +210,24 @@ def _members(data: dict[str, Any], errors: list[str]) -> tuple[Member, ...]:
             errors.append(f"members entry {i + 1} needs agent, bot_id and user_id (run `coordbot link` again)")
             continue
         out.append(Member(agent, bot, user, name if isinstance(name, str) else ""))
+    return tuple(out)
+
+
+def _signing_keys(data: dict[str, Any], errors: list[str]) -> tuple[TeamKey, ...]:
+    from .signing import valid_key
+
+    raw = data.get("signing_keys", [])
+    if not isinstance(raw, list):
+        errors.append("signing_keys must be a list (written by `coordbot key add`)")
+        return ()
+    out: list[TeamKey] = []
+    for i, k in enumerate(raw):
+        bot = _as_id(k.get("bot_id")) if isinstance(k, dict) else None
+        if bot is None or not valid_key(k.get("key")):
+            # never skipped quietly: without its keys a bot would count as one that doesn't sign
+            errors.append(f"signing_keys entry {i + 1} needs bot_id and key (run `coordbot key add` again)")
+            continue
+        out.append(TeamKey(str(k.get("agent", "")), bot, k["key"]))
     return tuple(out)
 
 

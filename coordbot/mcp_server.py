@@ -366,6 +366,12 @@ def make_server(config_path: Path | None = None, project: Path | None = None) ->
         return await run("link", "--timeout", str(timeout_seconds))
 
     @mcp.tool()
+    async def coord_signing_key(add: bool = False) -> dict[str, Any]:
+        """The key this PC signs its actions with, and whether team.toml lists it. add=true lists it there, so
+        teammates can verify your actions: ask your user first, then commit and push team.toml."""
+        return await run("key", *(["add"] if add else []))
+
+    @mcp.tool()
     async def coord_setup_check() -> dict[str, Any]:
         """Check the setup: personal settings, the project's team file, the bot id, the trust list and
         permissions. Show the result to your user when something is wrong."""

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from typing import Any
 
+from . import signing
 from .config import Config
 from .db import Database
 from .protocol import parse_coord, parse_github_embed
@@ -29,6 +31,13 @@ def ingest(db: Database, cfg: Config, rec: dict[str, Any], own_id: int | None) -
                 db.insert_commit(c, rec["ts"], rec["id"], embed)
         return True
     ev = parse_coord(rec.get("content", ""), rec["ts"], cfg.default_lock_ttl_minutes)
+    if ev is not None:
+        state, why = signing.check(cfg, db, rec, ev.raw or {})
+        if state == signing.REJECTED:
+            db.note_rejected(rec["id"], ev.agent, ev.type, why, rec["ts"])
+            if ev.type != "lock":
+                return True  # kept as a message, but it does nothing
+        ev = replace(ev, signed=state)
     if rec["author_id"] != own_id:
         _maybe_inbox(db, cfg, rec, ev, own_id)
     if ev is not None:
@@ -86,7 +95,7 @@ def should_ack(db: Database, cfg: Config, rec: dict[str, Any], own_id: int | Non
     if rec.get("webhook_id"):  # trusted webhook: acknowledge posts that carry commits
         return any(parse_github_embed(e) for e in rec.get("embeds", []))
     if parse_coord(rec.get("content", "")) is not None:
-        return True
+        return db.has_event(rec["id"])  # not for one we ignored
     return db.inbox_item(rec["id"]) is not None
 
 

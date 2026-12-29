@@ -19,12 +19,12 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import links, ui
-from .config import (DEFAULT_OAUTH_PORT, PLACEHOLDER_TOKEN, TEAM_DIR, TEAM_FILE, ConfigError, Member, _NAME_RE,
-                     default_config_path, find_team_file, load_team)
+from . import links, signing, ui
+from .config import (DEFAULT_OAUTH_PORT, PLACEHOLDER_TOKEN, TEAM_DIR, TEAM_FILE, ConfigError, Member, TeamKey,
+                     _NAME_RE, default_config_path, find_team_file, load_team)
 from .discord_client import invite_url
-from .oauth import (ME_URL, USER_AGENT, DiscordUser, LinkProblem, _toml_str, add_trusted_user, link_user,
-                    redirect_uri, set_team_bool, upsert_member)
+from .oauth import (ME_URL, USER_AGENT, DiscordUser, LinkProblem, _toml_str, add_signing_key,
+                    add_trusted_user, link_user, redirect_uri, set_team_bool, upsert_member)
 from .setup import doctor_report, render_report, write_config
 
 PORTAL = "https://discord.com/developers/applications"
@@ -422,7 +422,12 @@ def _run(path: Path, project: Path | None, open_browser: bool) -> int:
             if upsert_member(team.path, Member(agent, bot_id, user.id, user.name)):
                 changed.append(team.path)
                 print(ui.ok(f"Added you ({ui.value(user.name or user.id)}, agent {ui.value(agent)}) to the team."))
-        except LinkProblem as exc:
+            key = signing.load(signing.key_path(path, team, team.channel_id))
+            if add_signing_key(team.path, TeamKey(agent, bot_id, key.public)):
+                changed.append(team.path)
+                print(ui.ok(f"Added this PC's signing key {ui.value(key.fingerprint)}, so teammates can verify "
+                            "your agent's actions."))
+        except (LinkProblem, signing.KeyProblem) as exc:
             print(ui.err(str(exc)))
         if ensure_mcp_json(team.root):
             changed.append(team.root / ".mcp.json")

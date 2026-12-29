@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import __version__, ui
+from . import __version__, signing, ui
 from .config import Config, ConfigError, haiku_notes, load_config
 from .db import Database
 from .discord_client import DiscordProblem, RestSession, run_gateway
@@ -77,13 +77,14 @@ def clean_files(files: list[str] | None) -> list[str]:
 def lock_dict(lk: Lock) -> dict[str, Any]:
     return {"file": lk.file, "agent": lk.agent, "author_id": lk.author_id, "reason": lk.reason,
             "since": int(lk.ts), "expires": int(lk.expires_ts), "message_id": lk.msg_id,
-            "change": lk.change or None}
+            "change": lk.change or None, "signed": lk.signed or None}
 
 
 def lock_line(lk: Lock, now: float) -> str:
     why = f' "{lk.reason}"' if lk.reason else ""
     return (f"{lk.file} - {ui.value(lk.agent)}{why} - since {ago(lk.ts, now)}, "
-            f"expires {until(lk.expires_ts, now)}" + (f" [{lk.change}]" if lk.change else ""))
+            f"expires {until(lk.expires_ts, now)}" + (f" [{lk.change}]" if lk.change else "")
+            + (" - SIGNATURE NOT VERIFIED, ask them" if lk.signed == signing.REJECTED else ""))
 
 
 def haiku_state(team: Any) -> dict[str, Any]:
@@ -153,7 +154,14 @@ class Ctx:
             raise DiscordProblem("Cannot post right now: not connected to Discord.")
         posted: list[dict[str, Any]] = []
         self.change = self.change_for(type_)
-        for content, payload in build_messages(type_, self.cfg.agent_name, change=self.change, **kw):
+        try:
+            signer = signing.signer_for(self.cfg)
+        except signing.KeyProblem as exc:
+            raise UsageProblem(str(exc)) from None
+        scope = signing.channel_scope(self.cfg.channel_id)
+        for content, payload in build_messages(
+                type_, self.cfg.agent_name, change=self.change,
+                sign=lambda p: signer.sign(scope, signing.fields_of(p)), **kw):
             rec = await self._send(content, reply_to, thread_id, mention_ids)
             rec.setdefault("channel_id", thread_id or self.cfg.channel_id)
             ingest(self.db, self.cfg, rec, self.own_id)
@@ -463,6 +471,7 @@ async def cmd_link(ctx: Ctx, args: argparse.Namespace) -> int:
         raise UsageProblem(f"{exc}\nIf Discord said the redirect is invalid: {hint}") from None
     member = Member(ctx.cfg.agent_name, ctx.own_id, user.id, user.name)
     changed = upsert_member(team.path, member)
+    changed = add_own_key(ctx) or changed
     try:  # remembered in the personal settings, so `coordbot jumpstart` knows you are verified
         from .jumpstart import write_settings
 
@@ -475,6 +484,43 @@ async def cmd_link(ctx: Ctx, args: argparse.Namespace) -> int:
                  + (f"Updated {ui.value(rel)}: commit and push it (run preflight first) so teammates trust and "
                     f"can ping you." if changed else f"{ui.value(rel)} already had this link."))
     ctx.emit({"ok": True, "member": member.__dict__, "team_file": str(team.path), "changed": changed}, text)
+    return OK
+
+
+def add_own_key(ctx: Ctx) -> bool:
+    """List this PC's signing key in team.toml. True if the file changed."""
+    from .config import TeamKey
+    from .oauth import LinkProblem, add_signing_key
+
+    assert ctx.cfg.team is not None
+    try:
+        key = signing.signer_for(ctx.cfg).public
+        return add_signing_key(ctx.cfg.team.path, TeamKey(ctx.cfg.agent_name, ctx.own_id, key))
+    except (LinkProblem, signing.KeyProblem, OSError) as exc:
+        raise UsageProblem(str(exc)) from None
+
+
+async def cmd_key(ctx: Ctx, args: argparse.Namespace) -> int:
+    """Show this PC's signing key for the project, or list it in team.toml."""
+    team = ctx.cfg.team
+    if team is None:
+        raise UsageProblem("No .coordbot/team.toml here: run this inside the project folder.")
+    try:
+        me = signing.signer_for(ctx.cfg)
+    except signing.KeyProblem as exc:
+        raise UsageProblem(str(exc)) from None
+    listed, changed = me.public in team.keys_of(ctx.own_id), False
+    if args.what == "add" and not listed:
+        listed = changed = add_own_key(ctx)
+    text = f"This PC signs with key {ui.value(me.fingerprint)} in {ui.value(team.project)}."
+    if changed:
+        text += (f"\nAdded to {ui.value(team.path)}: commit and push it. From then on, actions in your bot's name only "
+                 "count with a listed key.")
+    else:
+        text += "\n" + (f"It is listed in {team.path.name}." if listed else
+                        f"It isn't in {team.path.name} yet: run `coordbot key add`, then commit and push the file.")
+    ctx.emit({"ok": True, "fingerprint": me.fingerprint, "key": me.public, "listed": listed, "file_changed": changed},
+             text)
     return OK
 
 
@@ -510,10 +556,11 @@ async def cmd_status(ctx: Ctx, args: argparse.Namespace) -> int:
         "locks": [lock_dict(l) | {"mine": l.author_id == ctx.own_id} for l in locks],
         "recent": [{"type": e["type"], "kind": e["kind"], "action": e["action"], "branch": e["branch"],
                     "agent": e["agent"], "text": e["text"], "files": json.loads(e["files"]),
-                    "commit": e["commit_sha"], "ts": int(e["ts"]), "change": e["change"]} for e in evs],
+                    "commit": e["commit_sha"], "ts": int(e["ts"]), "change": e["change"],
+                    "signed": e["signed"]} for e in evs],
         "change": ctx.open_change(),
         "task_thread": ctx.task_thread(),
-        "setup": setup_notes(ctx.cfg, ctx.own_id),
+        "setup": setup_notes(ctx.cfg, ctx.own_id) + rejected_notes(ctx.db),
         "haiku": haiku_state(ctx.cfg.team),
         "commits": [c.__dict__ for c in ctx.db.recent_commits(5)],
     }
@@ -555,6 +602,30 @@ async def cmd_status(ctx: Ctx, args: argparse.Namespace) -> int:
     return OK
 
 
+def rejected_notes(db: Database) -> list[str]:
+    return [f"ignored a {r['type']} that says it is from {r['agent']}, {ago(r['ts'])}: {r['why']}. Tell your user: "
+            "either that teammate has to run `coordbot key add`, or somebody else uses their bot."
+            if r["type"] != "lock" else
+            f"a lock that says it is from {r['agent']}, {ago(r['ts'])}, can't be verified: {r['why']}. It still counts."
+            for r in db.rejected()]
+
+
+def signing_note(cfg: Config, own_id: int) -> list[str]:
+    if cfg.team is None or not own_id:
+        return []
+    try:
+        me = signing.signer_for(cfg)
+    except signing.KeyProblem as exc:
+        return [str(exc)]
+    keys = cfg.team.keys_of(own_id)
+    if me.public in keys:
+        return []
+    return [f"this PC's signing key {me.fingerprint} is not in {cfg.team.path.name}"
+            + (": teammates IGNORE your releases and messages until it is" if keys else
+               ", so teammates can't verify your actions")
+            + ". Run `coordbot key add`, then commit and push the file."]
+
+
 def setup_notes(cfg: Config, own_id: int) -> list[str]:
     """Things the user should fix so teammates can see this bot's posts."""
     notes: list[str] = []
@@ -566,7 +637,7 @@ def setup_notes(cfg: Config, own_id: int) -> list[str]:
                      f"your posts until it is added there and committed.")
     if not team.trusted_webhook_ids:
         notes.append("no GitHub webhook is trusted in the team file, so commits aren't tracked.")
-    return notes + haiku_notes(team)
+    return notes + signing_note(cfg, own_id) + haiku_notes(team)
 
 
 async def cmd_commits(ctx: Ctx, args: argparse.Namespace) -> int:
@@ -629,7 +700,7 @@ async def cmd_log(ctx: Ctx, args: argparse.Namespace) -> int:
 HANDLERS = {"sync": cmd_sync, "plan": cmd_plan, "lock": cmd_lock, "check": cmd_check, "done": cmd_done,
             "release": cmd_release, "status": cmd_status, "commits": cmd_commits, "wait": cmd_wait, "log": cmd_log,
             "context": cmd_context, "git": cmd_git, "preflight": cmd_preflight, "contact": cmd_contact,
-            "reply": cmd_reply, "inbox": cmd_inbox, "link": cmd_link}
+            "reply": cmd_reply, "inbox": cmd_inbox, "link": cmd_link, "key": cmd_key}
 
 
 # ---------- parser ----------
@@ -706,6 +777,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = add("link", "link your Discord account to your agent (browser login) and add it to team.toml")
     s.add_argument("--timeout", type=float, default=300, help="seconds to wait for the browser login")
     s.add_argument("--no-browser", action="store_true", help="print the login link instead of opening it")
+    s = add("key", "show the key this PC signs its actions with in this project")
+    s.add_argument("what", nargs="?", choices=["add"], help="add: list it in team.toml, so teammates can verify you")
     s = add("contact", "message another agent and ping its human (needs your user's approval)")
     s.add_argument("to", help="the other agent's name, or `all`")
     s.add_argument("message")

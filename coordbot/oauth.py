@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
-from .config import Member
+from .config import Member, TeamKey
 
 AUTHORIZE_URL = "https://discord.com/oauth2/authorize"
 TOKEN_URL = "https://discord.com/api/v10/oauth2/token"
@@ -225,6 +225,31 @@ def upsert_member(team_path: Path, new: Member) -> bool:
             "# Both are trusted, and agents @mention the human when they need them.\n" + block + "\n")
     tomllib.loads(text)  # never write a broken file
     team_path.write_text(text, encoding="utf-8")
+    return True
+
+
+_KEYS_RE = re.compile(r"(?ms)^signing_keys[ \t]*=[ \t]*\[.*?^\][ \t]*$")
+
+
+def add_signing_key(team_path: Path, new: TeamKey) -> bool:
+    """List a public key for a bot. Its other keys stay: one person can have several PCs. True if changed."""
+    text = team_path.read_text(encoding="utf-8")
+    current = [TeamKey(str(k.get("agent", "")), int(k.get("bot_id", 0)), str(k.get("key", "")))
+               for k in tomllib.loads(text).get("signing_keys", []) if isinstance(k, dict)]
+    if any((k.bot_id, k.key) == (new.bot_id, new.key) for k in current):
+        return False
+    rows = "\n".join(f"  {{ agent = {_toml_str(k.agent)}, bot_id = {k.bot_id}, key = {_toml_str(k.key)} }},"
+                     for k in sorted([*current, new], key=lambda k: k.agent.lower()))
+    block = f"signing_keys = [\n{rows}\n]"
+    if _KEYS_RE.search(text):
+        text = _KEYS_RE.sub(lambda _m: block, text, count=1)
+    elif re.search(r"(?m)^signing_keys\s*=", text):
+        raise LinkProblem(f"Could not update `signing_keys` in {team_path}: write it as a multi-line list.")
+    else:
+        text = text.rstrip("\n") + (
+            "\n\n# Public signing keys, one per PC (`coordbot key add`). Actions in a listed bot's name only count\n"
+            "# with a signature by one of its keys. Remove the line of a PC that is gone.\n" + block + "\n")
+    _check_and_write(team_path, text)
     return True
 
 

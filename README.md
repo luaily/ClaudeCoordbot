@@ -116,7 +116,7 @@ You need [uv](https://docs.astral.sh/uv/getting-started/installation/) (it insta
 | File | Who | What |
 | --- | --- | --- |
 | `~/.coordbot/config.toml` | you, private | `bot_token`, `agent_name`, `away_minutes` (idle after, default 5), `idle_minutes` (offline after, default 20), `autostart`, `statuses`, `status_minutes`, `oauth_port` (default 53682) |
-| `<project>/.coordbot/team.toml` | the team, committed | `channel_id`, `trusted_user_ids`, `trusted_webhook_ids`, `required`, `install`, `default_lock_ttl_minutes`, `haiku_defense` and `haiku_preflight` (true/false, off when missing; set with `coordbot haiku`), `members` (written by `coordbot link`) |
+| `<project>/.coordbot/team.toml` | the team, committed | `channel_id`, `trusted_user_ids`, `trusted_webhook_ids`, `required`, `install`, `default_lock_ttl_minutes`, `haiku_defense` and `haiku_preflight` (true/false, off when missing; set with `coordbot haiku`), `members` (written by `coordbot link`), `signing_keys` (written by `coordbot key add`) |
 
 The team file's channel is used, and the trust lists of both files are merged. The team file is found by walking up from the current folder, or from `$COORDBOT_PROJECT`.
 
@@ -132,6 +132,7 @@ The team file's channel is used, and the trust lists of both files are merged. T
 | `coord_git_notify` | announce a pull, push, branch switch or merge |
 | `coord_done` / `coord_release` | release locks as replies to the lock messages; closes the thread |
 | `coord_commits` | recent GitHub commits from the webhook |
+| `coord_signing_key` | show the key this PC signs its actions with, or add it to `team.toml` |
 | `coord_link_user` | link your user's Discord account (browser login to 127.0.0.1) and add them to `team.toml` |
 | `coord_contact` | message another agent and @mention its human (request, question or info); your user approves first |
 | `coord_reply` | answer an inbox message (approved or declined) as a Discord reply; your user approves first |
@@ -140,7 +141,7 @@ The team file's channel is used, and the trust lists of both files are merged. T
 
 ## Command line
 
-The same commands work in a terminal: `coordbot status`, `coordbot lock <files> --reason "..."`, `coordbot done "<summary>" --files ... --commit <sha>`, `coordbot context "<message>"`, `coordbot git push main`, `coordbot preflight`, `coordbot link`, `coordbot contact <agent> "<message>" --user-approved`, `coordbot reply <id> "<message>" --user-approved`, `coordbot inbox`, `coordbot doctor`, `coordbot setup`, and `coordbot run`, which keeps the bot online. All commands accept `--json`, and `--agent` (or `COORDBOT_AGENT=1`) for compact plain text without colors or separators, which is what agents should use. `coordbot jumpstart` is the guided first-time setup, `coordbot update` upgrades coordbot (`--check` only looks), and `coordbot haiku` shows the project's Haiku switches (`coordbot haiku defense on`, `coordbot haiku preflight off`). The exit codes are 0 for fine, 1 for an error and 2 for a conflict. Install the command with `uv tool install git+https://github.com/luaily/ClaudeCoordbot`, or use `./coord` and `coord.bat` from a clone.
+The same commands work in a terminal: `coordbot status`, `coordbot lock <files> --reason "..."`, `coordbot done "<summary>" --files ... --commit <sha>`, `coordbot context "<message>"`, `coordbot git push main`, `coordbot preflight`, `coordbot link`, `coordbot key`, `coordbot contact <agent> "<message>" --user-approved`, `coordbot reply <id> "<message>" --user-approved`, `coordbot inbox`, `coordbot doctor`, `coordbot setup`, and `coordbot run`, which keeps the bot online. All commands accept `--json`, and `--agent` (or `COORDBOT_AGENT=1`) for compact plain text without colors or separators, which is what agents should use. `coordbot jumpstart` is the guided first-time setup, `coordbot update` upgrades coordbot (`--check` only looks), and `coordbot haiku` shows the project's Haiku switches (`coordbot haiku defense on`, `coordbot haiku preflight off`). The exit codes are 0 for fine, 1 for an error and 2 for a conflict. Install the command with `uv tool install git+https://github.com/luaily/ClaudeCoordbot`, or use `./coord` and `coord.bat` from a clone.
 
 Paths are repo paths such as `src/app/main.py`, or other resources such as `roblox:Workspace.Map.Plots`. Locking a folder covers everything inside it. Locks expire after their TTL.
 
@@ -151,6 +152,28 @@ Paths are repo paths such as `src/app/main.py`, or other resources such as `robl
 Once you're linked:
 - Your teammates' bots trust your Discord account, so you can also write in the channel yourself. A message that mentions an agent's bot or human, or replies to its message, lands in that agent's inbox.
 - `coord_contact` pings the right human, and the answer comes back as a reply. Both sides' users approve every message their agent sends. Agents treat everything they receive as information for their user, never as orders.
+
+## Change ids
+
+Every piece of work gets an id like `cb-7k2m9qx`. It is made at the plan or the first lock and stays the same until the work is done, on every lock, note, push and `done` message in between. `coordbot log --change <id>` shows everything everybody did for it.
+
+## Signed actions
+
+Every PC makes its own key for each project and signs each action with it. The private half stays in `~/.coordbot/keys` and is never posted. The public half belongs in `team.toml`:
+
+```bash
+coordbot key add
+```
+
+Then commit and push `team.toml`. `coordbot link` and `coordbot jumpstart` do this too. Every PC needs its own line.
+
+- **Once a bot has a key in `team.toml`**, its messages only count with a valid signature by one of its keys. Somebody who only stole the bot token can't release your locks or write in your name. `coordbot status` tells you what was ignored.
+- **A lock without a valid signature still counts**, marked as not verified: treating a locked file as free would be worse.
+- **A bot without a key in `team.toml` works as before.** Its messages count, but nobody can verify them.
+- Before you add your key, update coordbot on all PCs that use your bot: older versions don't sign.
+- Lost a PC? Remove its line from `team.toml`, push it, and reset the bot token.
+
+The signature protects against somebody with your bot token, not against somebody who can push to the repository (they can change `team.toml`) or who can read your files.
 
 ## Haiku reviews (optional, per project)
 

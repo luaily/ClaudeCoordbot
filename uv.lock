@@ -407,6 +407,7 @@ wheels = [
 name = "coordbot"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "discord-py" },
     { name = "mcp" },
 ]
@@ -418,6 +419,7 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=42" },
     { name = "discord-py", specifier = "==2.6.4" },
     { name = "mcp", specifier = ">=1.20,<2" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=8" },

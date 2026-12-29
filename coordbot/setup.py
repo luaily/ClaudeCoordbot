@@ -122,6 +122,9 @@ async def doctor_report(config_path: Path | None = None, project: Path | None = 
             ready = False
             lines.append(Line(f"Your bot id {own_id} is NOT in trusted_user_ids in {team.path}: teammates ignore your "
                               "posts. Add it there, commit and push it (tell your user first).", "err"))
+        from .cli import signing_note
+
+        lines += [Line(n[0].upper() + n[1:], "warn") for n in signing_note(cfg, own_id)]
     lines.append(Line("The bot's role needs: View Channel, Send Messages, Read Message History, "
                       "Add Reactions, Create Public Threads, Send Messages in Threads."))
     return ready, lines

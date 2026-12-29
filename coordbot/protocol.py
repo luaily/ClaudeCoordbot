@@ -7,7 +7,8 @@ import re
 import secrets
 import time
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 PROTOCOL_VERSION = 1
@@ -49,6 +50,8 @@ class CoordEvent:
     ref: str | None = None  # contact answer: id of the contact it answers
     decision: str | None = None  # contact answer: approved | declined
     change: str | None = None  # the piece of work this belongs to, like cb-7k2m9qx
+    raw: dict[str, Any] | None = field(default=None, repr=False, compare=False)  # what was signed: see signing.py
+    signed: str = ""  # what checking the signature gave
 
 
 def new_change_id() -> str:
@@ -198,7 +201,8 @@ def build_messages(type_: str, agent: str, *, files: list[str] | None = None, te
                    ts: float | None = None, kind: str | None = None, action: str | None = None,
                    branch: str | None = None, to: str | None = None, ref: str | None = None,
                    decision: str | None = None, mention: int | None = None,
-                   change: str | None = None) -> list[tuple[str, dict[str, Any]]]:
+                   change: str | None = None, sign: Callable[[dict[str, Any]], dict[str, str]] | None = None
+                   ) -> list[tuple[str, dict[str, Any]]]:
     """Return one or more (content, payload) pairs, each under the safe size limit."""
     if type_ not in TYPES:
         raise ValueError(f"unknown type {type_!r}")
@@ -221,6 +225,8 @@ def build_messages(type_: str, agent: str, *, files: list[str] | None = None, te
     def render(chunk: list[str]) -> tuple[str, dict[str, Any]]:
         payload = _payload(type_, agent, chunk, text, ttl, commit, all_, ts, kind, action, branch,
                            to, ref, decision, change)
+        if sign:
+            payload.update(sign(payload))
         human = _human(type_, agent, chunk, text, commit, all_, kind, action, branch, to, decision, mention)
         if change:
             human += f" · `{change}`"
@@ -310,7 +316,7 @@ def parse_coord(content: str, default_ts: float = 0.0, default_ttl: int | None =
                 return None
             branch = _str(d, "branch", MAX_BRANCH + 20)
         return CoordEvent(type_, agent, uid, tuple(files), text, ttl, commit, all_, float(ts),
-                          kind, action, branch, to, ref, decision, valid_change_id(d.get("change")))
+                          kind, action, branch, to, ref, decision, valid_change_id(d.get("change")), d)
     except (ValueError, TypeError, RecursionError):
         return None
 
